@@ -5,13 +5,139 @@ from tkinter import Canvas
 import math
 import time
 import subprocess
+import wave
+import io
+import struct
+import tempfile
 
 # Global variable for latency tracking
 latency_start = 0
 
+# Sound feedback configuration
+ENABLE_SOUND = True  # Set to False to disable all sounds
+
+# Cache for generated sounds
+_sound_cache = {}
+
+def generate_wav_bytes(frequency, duration_ms, sample_rate=44100):
+    """Generate WAV file bytes for a sine wave
+    
+    Args:
+        frequency: Frequency in Hz
+        duration_ms: Duration in milliseconds
+        sample_rate: Sample rate in Hz
+    
+    Returns:
+        bytes of WAV file data
+    """
+    duration_s = duration_ms / 1000.0
+    num_samples = int(sample_rate * duration_s)
+    frames = []
+    
+    # Generate sine wave samples
+    for i in range(num_samples):
+        sample = int(32767 * 0.3 * math.sin(2 * math.pi * frequency * i / sample_rate))
+        frames.append(struct.pack('<h', sample))
+    
+    audio_data = b''.join(frames)
+    
+    # Create WAV file in memory
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, 'wb') as wav_file:
+        wav_file.setnchannels(1)  # Mono
+        wav_file.setsampwidth(2)  # 2 bytes per sample
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(audio_data)
+    
+    return wav_buffer.getvalue()
+
+def play_beep(frequency=1000, duration=50):
+    """Play a beep sound through laptop speakers using PowerShell
+    
+    Args:
+        frequency: Frequency in Hz (default 1000)
+        duration: Duration in milliseconds (default 50)
+    """
+    if not ENABLE_SOUND:
+        return
+    
+    def _play():
+        try:
+            # Check cache first
+            cache_key = (frequency, duration)
+            if cache_key not in _sound_cache:
+                _sound_cache[cache_key] = generate_wav_bytes(frequency, duration)
+            
+            wav_data = _sound_cache[cache_key]
+            
+            # Create a temporary WAV file in temp directory
+            with tempfile.NamedTemporaryFile(suffix='.wav', delete=False, dir=tempfile.gettempdir()) as tmp:
+                tmp.write(wav_data)
+                tmp_path = tmp.name
+            
+            try:
+                # Use PowerShell to play the sound through default speakers
+                # This is more reliable than winsound.PlaySound()
+                ps_command = f'''
+$sound = New-Object System.Media.SoundPlayer "{tmp_path}"
+$sound.PlaySync()
+'''
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-Command", ps_command],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL
+                )
+            finally:
+                # Clean up temp file after a delay
+                def cleanup():
+                    time.sleep(1)
+                    try:
+                        os.unlink(tmp_path)
+                    except:
+                        pass
+                
+                threading.Thread(target=cleanup, daemon=True).start()
+        except Exception as e:
+            pass  # Silently ignore if playback fails
+    
+    # Play in a separate thread to avoid blocking UI
+    threading.Thread(target=_play, daemon=True).start()
+
+# Sound patterns for different button types
+def beep_navigation():
+    """High-pitched beep for navigation buttons"""
+    play_beep(1200, 40)
+
+def beep_media():
+    """Medium-pitched beep for media controls"""
+    play_beep(1000, 50)
+
+def beep_volume():
+    """Lower-pitched beep for volume controls"""
+    play_beep(800, 40)
+
+def beep_color():
+    """Double beep for color buttons"""
+    play_beep(1100, 30)
+    time.sleep(0.02)
+    play_beep(1100, 30)
+
 # Function to safely execute ADB actions (non-blocking, optimized for low latency)
 def send_key(code, button=None):
     global latency_start
+    
+    # Intelligent beep based on button type
+    if code in [19, 20, 21, 22, 3, 4]:  # Navigation buttons
+        beep_navigation()
+    elif code in [24, 25]:  # Volume buttons
+        beep_volume()
+    elif code in [183, 184, 185, 186]:  # Color buttons
+        beep_color()
+    elif code in [87, 88, 85]:  # Media controls (next, previous, play/pause)
+        beep_media()
+    else:  # Default beep for all other buttons
+        play_beep()
+    
     latency_start = time.time()
     
     def execute():
@@ -32,6 +158,7 @@ def send_key(code, button=None):
 
 # Function to show keyboard (non-blocking)
 def show_keyboard():
+    play_beep()  # Play beep when button is clicked
     thread = threading.Thread(target=lambda: (
         subprocess.Popen(["adb", "shell", "input", "method", "list"], 
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
@@ -83,9 +210,9 @@ def on_key_press(event):
     elif key == "space":
         send_play_pause()  # Play/Pause
     elif key == "braceleft" or key == "bracketleft":
-        send_key(89)  # Rewind
+        send_key(88)  # Rewind (MEDIA_PREVIOUS)
     elif key == "braceright" or key == "bracketright":
-        send_key(90)  # Forward
+        send_key(87)  # Forward (MEDIA_NEXT)
     
     # Volume controls
     elif key == "plus" or key == "equal":
@@ -286,7 +413,7 @@ media_frame.pack(pady=10)
 
 tk.Button(media_frame, text="⏮", font=("Arial", 14, "bold"), width=5, height=1, bg="#ff9933", fg="white",
           relief=tk.FLAT, highlightthickness=0, activebackground="#ffaa55",
-          command=lambda: send_key(89)).pack(side=tk.LEFT, padx=3)
+          command=lambda: send_key(88)).pack(side=tk.LEFT, padx=3)
 
 tk.Button(media_frame, text="⏸", font=("Arial", 14, "bold"), width=3, height=1, bg="#33ff99", fg="black",
           relief=tk.FLAT, highlightthickness=0, activebackground="#55ffaa",
@@ -294,7 +421,7 @@ tk.Button(media_frame, text="⏸", font=("Arial", 14, "bold"), width=3, height=1
 
 tk.Button(media_frame, text="⏭", font=("Arial", 14, "bold"), width=5, height=1, bg="#ff9933", fg="white",
           relief=tk.FLAT, highlightthickness=0, activebackground="#ffaa55",
-          command=lambda: send_key(90)).pack(side=tk.LEFT, padx=3)
+          command=lambda: send_key(87)).pack(side=tk.LEFT, padx=3)
 
 # Color Buttons Row
 color_frame = tk.Frame(root, bg="#1a1a1a", highlightthickness=0)
